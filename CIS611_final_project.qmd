@@ -1,0 +1,621 @@
+---
+title: "CIS611_final_project"
+format: html
+---
+
+#Download the expression data and verify the sample pairs
+```{r}
+options(timeout = 300)
+
+out_dir <- "analysis_output"
+dir.create(out_dir, showWarnings = FALSE)
+
+geo_base <- "https://ftp.ncbi.nlm.nih.gov/geo/"
+matrix_file <- file.path(out_dir, "GSE15852_series_matrix.txt.gz")
+annotation_file <- file.path(out_dir, "GPL96.annot.gz")
+
+download_if_needed <- function(relative_url, destination) {
+  if (!file.exists(destination)) {
+    download.file(
+      url = paste0(geo_base, relative_url),
+      destfile = destination,
+      mode = "wb"
+    )
+  }
+}
+
+download_if_needed(
+  "series/GSE15nnn/GSE15852/matrix/GSE15852_series_matrix.txt.gz",
+  matrix_file
+)
+
+download_if_needed(
+  "platforms/GPLnnn/GPL96/annot/GPL96.annot.gz",
+  annotation_file
+)
+
+geo_lines <- readLines(gzfile(matrix_file, encoding = "UTF-8"))
+
+read_sample_field <- function(field) {
+  prefix <- paste0("!Sample_", field, "\t")
+  line <- geo_lines[startsWith(geo_lines, prefix)]
+  stopifnot(length(line) == 1L)
+
+  fields <- strsplit(line, "\t", fixed = TRUE)[[1]]
+  gsub('^"|"$', "", fields[-1])
+}
+
+matrix_start <- which(geo_lines == "!series_matrix_table_begin")
+matrix_end <- which(geo_lines == "!series_matrix_table_end")
+
+stopifnot(
+  length(matrix_start) == 1L,
+  length(matrix_end) == 1L,
+  matrix_end > matrix_start
+)
+
+expression_raw <- as.matrix(
+  read.delim(
+    text = paste(
+      geo_lines[seq.int(matrix_start + 1L, matrix_end - 1L)],
+      collapse = "\n"
+    ),
+    row.names = 1L,
+    check.names = FALSE
+  )
+)
+
+metadata <- data.frame(
+  gsm = read_sample_field("geo_accession"),
+  title = read_sample_field("title"),
+  source = read_sample_field("source_name_ch1"),
+  stringsAsFactors = FALSE
+)
+
+stopifnot(
+  !anyDuplicated(metadata$gsm),
+  !anyDuplicated(colnames(expression_raw)),
+  !anyDuplicated(rownames(expression_raw))
+)
+
+# Put the metadata in the same order as the expression columns.
+sample_index <- match(colnames(expression_raw), metadata$gsm)
+stopifnot(!anyNA(sample_index))
+
+metadata <- metadata[sample_index, , drop = FALSE]
+rownames(metadata) <- metadata$gsm
+
+# Validate the title pattern before extracting the patient ID.
+stopifnot(
+  all(grepl("^(Normal BC[0-9]+N|Cancer BC[0-9]+T)$", metadata$title))
+)
+
+metadata$patient <- sub(
+  "^(Normal|Cancer) (BC[0-9]+)[NT]$",
+  "\\2",
+  metadata$title
+)
+
+metadata$tissue <- factor(
+  ifelse(startsWith(metadata$title, "Normal "), "Normal", "Tumor"),
+  levels = c("Normal", "Tumor")
+)
+
+expected_source <- ifelse(
+  metadata$tissue == "Normal",
+  "normal breast tissue",
+  "breast tumor tissue"
+)
+
+stopifnot(all(metadata$source == expected_source))
+
+# Each row must contain exactly one normal and one tumor sample.
+pair_counts <- table(metadata$patient, metadata$tissue)
+stopifnot(nrow(pair_counts) == 43L, all(pair_counts == 1L))
+
+normal <- metadata[metadata$tissue == "Normal", , drop = FALSE]
+tumor <- metadata[metadata$tissue == "Tumor", , drop = FALSE]
+
+normal <- normal[order(normal$patient), , drop = FALSE]
+tumor <- tumor[match(normal$patient, tumor$patient), , drop = FALSE]
+
+stopifnot(identical(normal$patient, tumor$patient))
+
+pairs <- data.frame(
+  patient = normal$patient,
+  normal_gsm = normal$gsm,
+  tumor_gsm = tumor$gsm
+)
+
+write.csv(metadata, file.path(out_dir, "samples.csv"), row.names = FALSE)
+write.csv(pairs, file.path(out_dir, "pairs.csv"), row.names = FALSE)
+
+dim(expression_raw)
+head(pairs)
+```
+```{r}
+# Identify probe sets with missing, infinite, or nonpositive intensities.
+finite_values <- is.finite(expression_raw)
+nonpositive_values <- finite_values & expression_raw <= 0
+valid_rows <- rowSums(!finite_values | nonpositive_values) == 0L
+
+expression_log2 <- log2(expression_raw[valid_rows, , drop = FALSE])
+
+# Column j now contains the tumor-minus-normal difference for patient j.
+paired_difference <-
+  expression_log2[, pairs$tumor_gsm, drop = FALSE] -
+  expression_log2[, pairs$normal_gsm, drop = FALSE]
+
+colnames(paired_difference) <- pairs$patient
+
+# The paired t statistic requires nonzero variability in the differences.
+difference_sd <- apply(paired_difference, 1, sd)
+testable <- is.finite(difference_sd) & difference_sd > 0
+
+qc_summary <- data.frame(
+  samples = ncol(expression_raw),
+  matched_pairs = nrow(pairs),
+  original_probe_sets = nrow(expression_raw),
+  nonfinite_values = sum(!finite_values),
+  nonpositive_values = sum(nonpositive_values),
+  probes_removed_for_invalid_values = sum(!valid_rows),
+  probes_removed_for_constant_differences = sum(!testable),
+  tested_probe_sets = sum(testable)
+)
+
+print(qc_summary)
+
+write.csv(
+  qc_summary,
+  file.path(out_dir, "qc_summary.csv"),
+  row.names = FALSE
+)
+
+paired_difference <- paired_difference[testable, , drop = FALSE]
+difference_sd <- difference_sd[testable]
+```
+
+
+
+
+
+#Check the intensities and apply the log₂ transformation
+```{r}
+n_pairs <- ncol(paired_difference)
+
+mean_difference <- rowMeans(paired_difference)
+standard_error <- difference_sd / sqrt(n_pairs)
+
+t_statistic <- mean_difference / standard_error
+raw_p <- 2 * pt(-abs(t_statistic), df = n_pairs - 1L)
+
+results <- data.frame(
+  probe_id = rownames(paired_difference),
+  log2FC = unname(mean_difference),
+  fold_change = unname(2^mean_difference),
+  t_statistic = unname(t_statistic),
+  raw_p = unname(raw_p),
+  BH_FDR = unname(p.adjust(raw_p, method = "BH"))
+)
+
+results <- results[order(results$raw_p), , drop = FALSE]
+
+# Keep the nominal p-value and adjusted p-value criteria separate.
+results$raw_p_below_001 <- results$raw_p < 0.001
+results$fdr_below_05 <- results$BH_FDR < 0.05
+results$fdr_below_001 <- results$BH_FDR < 0.001
+results$greater_than_twofold <- abs(results$log2FC) > 1
+
+results$qualifies <-
+  results$raw_p_below_001 & results$greater_than_twofold
+
+results$adjusted_and_twofold <-
+  results$fdr_below_001 & results$greater_than_twofold
+
+qualifying <- results[results$qualifies, , drop = FALSE]
+
+summary_counts <- data.frame(
+  metric = c(
+    "Matched patient pairs",
+    "Probe sets tested",
+    "Raw p < .001",
+    "BH FDR < .05",
+    "BH FDR < .001",
+    "Raw p < .001 and greater than twofold",
+    "BH FDR < .001 and greater than twofold",
+    "Higher in tumor among the raw-p twofold results",
+    "Lower in tumor among the raw-p twofold results"
+  ),
+  count = c(
+    n_pairs,
+    nrow(results),
+    sum(results$raw_p_below_001),
+    sum(results$fdr_below_05),
+    sum(results$fdr_below_001),
+    nrow(qualifying),
+    sum(results$adjusted_and_twofold),
+    sum(qualifying$log2FC > 0),
+    sum(qualifying$log2FC < 0)
+  )
+)
+
+print(summary_counts, row.names = FALSE)
+
+write.csv(
+  summary_counts,
+  file.path(out_dir, "summary_counts.csv"),
+  row.names = FALSE
+)
+```
+
+
+#3 Run the paired t-tests and adjust the p-values
+```{r}
+n_pairs <- ncol(paired_difference)
+
+mean_difference <- rowMeans(paired_difference)
+standard_error <- difference_sd / sqrt(n_pairs)
+
+t_statistic <- mean_difference / standard_error
+raw_p <- 2 * pt(-abs(t_statistic), df = n_pairs - 1L)
+
+results <- data.frame(
+  probe_id = rownames(paired_difference),
+  log2FC = unname(mean_difference),
+  fold_change = unname(2^mean_difference),
+  t_statistic = unname(t_statistic),
+  raw_p = unname(raw_p),
+  BH_FDR = unname(p.adjust(raw_p, method = "BH"))
+)
+
+results <- results[order(results$raw_p), , drop = FALSE]
+
+# Keep the nominal p-value and adjusted p-value criteria separate.
+results$raw_p_below_001 <- results$raw_p < 0.001
+results$fdr_below_05 <- results$BH_FDR < 0.05
+results$fdr_below_001 <- results$BH_FDR < 0.001
+results$greater_than_twofold <- abs(results$log2FC) > 1
+
+results$qualifies <-
+  results$raw_p_below_001 & results$greater_than_twofold
+
+results$adjusted_and_twofold <-
+  results$fdr_below_001 & results$greater_than_twofold
+
+qualifying <- results[results$qualifies, , drop = FALSE]
+
+summary_counts <- data.frame(
+  metric = c(
+    "Matched patient pairs",
+    "Probe sets tested",
+    "Raw p < .001",
+    "BH FDR < .05",
+    "BH FDR < .001",
+    "Raw p < .001 and greater than twofold",
+    "BH FDR < .001 and greater than twofold",
+    "Higher in tumor among the raw-p twofold results",
+    "Lower in tumor among the raw-p twofold results"
+  ),
+  count = c(
+    n_pairs,
+    nrow(results),
+    sum(results$raw_p_below_001),
+    sum(results$fdr_below_05),
+    sum(results$fdr_below_001),
+    nrow(qualifying),
+    sum(results$adjusted_and_twofold),
+    sum(qualifying$log2FC > 0),
+    sum(qualifying$log2FC < 0)
+  )
+)
+
+print(summary_counts, row.names = FALSE)
+
+write.csv(
+  summary_counts,
+  file.path(out_dir, "summary_counts.csv"),
+  row.names = FALSE
+)
+```
+
+#Look up CD24, CD36, LEP, and LPL
+```{r}
+annotation_lines <- readLines(
+  gzfile(annotation_file, encoding = "UTF-8")
+)
+
+annotation_header <- which(startsWith(annotation_lines, "ID\t"))
+annotation_end <- which(annotation_lines == "!platform_table_end")
+
+stopifnot(
+  length(annotation_header) == 1L,
+  length(annotation_end) == 1L,
+  annotation_end > annotation_header
+)
+
+annotation <- read.delim(
+  text = paste(
+    annotation_lines[seq.int(annotation_header, annotation_end - 1L)],
+    collapse = "\n"
+  ),
+  quote = "",
+  comment.char = "",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+stopifnot(all(c("ID", "Gene symbol") %in% names(annotation)))
+
+annotation <- annotation[!duplicated(annotation$ID), , drop = FALSE]
+
+results$gene_symbol <- annotation[["Gene symbol"]][
+  match(results$probe_id, annotation$ID)
+]
+
+write.csv(
+  results,
+  file.path(out_dir, "paired_results.csv"),
+  row.names = FALSE
+)
+
+# Some probes have multiple symbols separated by "///".
+symbols <- results$gene_symbol
+symbols[is.na(symbols)] <- ""
+symbol_list <- strsplit(symbols, "\\s*///\\s*")
+
+target_genes <- c("CD24", "CD36", "LEP", "LPL")
+
+target_probes <- do.call(
+  rbind,
+  lapply(target_genes, function(gene) {
+    hits <- vapply(
+      symbol_list,
+      function(probe_symbols) gene %in% probe_symbols,
+      logical(1)
+    )
+
+    matches <- results[hits, , drop = FALSE]
+    matches$target_gene <- rep(gene, nrow(matches))
+    matches
+  })
+)
+
+stopifnot(all(target_genes %in% target_probes$target_gene))
+
+# Results are already sorted by raw p-value within each gene.
+target_table <- target_probes[
+  !duplicated(target_probes$target_gene),
+  c("target_gene", "probe_id", "log2FC", "raw_p", "BH_FDR")
+]
+
+print(target_table, row.names = FALSE)
+
+write.csv(
+  target_probes,
+  file.path(out_dir, "target_probes.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  target_table,
+  file.path(out_dir, "target_gene_summary.csv"),
+  row.names = FALSE
+)
+```
+
+#Make the four figures
+## Violon plot
+```{r}
+tissue_colors <- c(Normal = "#217789", Tumor = "#AE4334")
+
+
+volcano_y <- -log10(pmax(results$raw_p, .Machine$double.xmin))
+
+plot(
+  results$log2FC,
+  volcano_y,
+  pch = 16,
+  cex = 0.45,
+  col = adjustcolor("#738496", alpha.f = 0.35),
+  xlab = "Mean paired log2 fold change (tumor minus normal)",
+  ylab = "-log10(raw paired p-value)",
+  main = "Differential expression in matched breast tissues"
+)
+
+abline(v = c(-1, 1), h = 3, lty = 2, col = "gray45")
+
+points(
+  results$log2FC[results$qualifies],
+  volcano_y[results$qualifies],
+  pch = 16,
+  cex = 0.65,
+  col = tissue_colors["Tumor"]
+)
+
+legend(
+  "topright",
+  legend = "Raw p < .001 and greater than twofold",
+  pch = 16,
+  col = tissue_colors["Tumor"],
+  bty = "n",
+  cex = 0.8
+)
+
+```
+
+##Heatmap
+```{r}
+top_probe_ids <- head(qualifying$probe_id, 40)
+stopifnot(length(top_probe_ids) >= 2L)
+
+heat_expression <- expression_log2[top_probe_ids, , drop = FALSE]
+
+# scale() works on columns. Transpose twice to scale each probe row.
+heat_z <- t(scale(t(heat_expression)))
+
+sample_strip <- unname(
+  tissue_colors[as.character(metadata[colnames(heat_z), "tissue"])]
+)
+
+heatmap(
+  heat_z,
+  scale = "none",
+  distfun = function(x) dist(x, method = "euclidean"),
+  hclustfun = function(x) hclust(x, method = "average"),
+  ColSideColors = sample_strip,
+  col = colorRampPalette(c("#2166AC", "#F7F7F7", "#B2182B"))(100),
+  labRow = rep("", nrow(heat_z)),
+  labCol = rep("", ncol(heat_z)),
+  margins = c(4, 4),
+  xlab = "Clustered tissue samples",
+  ylab = "Top 40 probe sets",
+  main = "Row-standardized log2 expression"
+)
+
+```
+
+## PCA plot
+```{r}
+pca_fit <- prcomp(
+  t(expression_log2),
+  center = TRUE,
+  scale. = FALSE
+)
+
+variance_percent <- 100 * pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+
+pca_scores <- data.frame(
+  gsm = rownames(pca_fit$x),
+  PC1 = pca_fit$x[, 1],
+  PC2 = pca_fit$x[, 2],
+  tissue = metadata[rownames(pca_fit$x), "tissue"]
+)
+
+pca_variance <- data.frame(
+  component = c("PC1", "PC2"),
+  variance_percent = variance_percent[1:2]
+)
+
+print(pca_variance, row.names = FALSE)
+
+write.csv(
+  pca_scores,
+  file.path(out_dir, "pca_scores.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  pca_variance,
+  file.path(out_dir, "pca_variance.csv"),
+  row.names = FALSE
+)
+
+plot(
+  pca_scores$PC1,
+  pca_scores$PC2,
+  pch = 16,
+  col = tissue_colors[as.character(pca_scores$tissue)],
+  xlab = sprintf("PC1 (%.1f%% of variance)", variance_percent[1]),
+  ylab = sprintf("PC2 (%.1f%% of variance)", variance_percent[2]),
+  main = "Principal component analysis of breast tissue samples"
+)
+
+legend(
+  "topright",
+  legend = names(tissue_colors),
+  col = tissue_colors,
+  pch = 16,
+  bty = "n"
+)
+```
+
+## Quality-control boxplots
+```{r}
+
+boxplot(
+  expression_log2,
+  outline = FALSE,
+  xaxt = "n",
+  border = "gray40",
+  col = adjustcolor(
+    tissue_colors[as.character(metadata$tissue)],
+    alpha.f = 0.35
+  ),
+  xlab = "Samples in GEO matrix order",
+  ylab = "Log2 expression intensity",
+  main = "Expression distributions across the 86 arrays"
+)
+
+tick_positions <- c(1, 20, 40, 60, 86)
+axis(1, at = tick_positions, labels = tick_positions)
+
+```
+
+#Run the paired limma model from the proposal
+```{r}
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+BiocManager::install("limma")
+```
+```{r}
+stopifnot(identical(colnames(expression_log2), metadata$gsm))
+
+metadata$patient <- factor(metadata$patient)
+
+design <- model.matrix(
+  ~ patient + tissue,
+  data = metadata
+)
+
+limma_expression <- expression_log2[
+  rownames(paired_difference),
+  ,
+  drop = FALSE
+]
+
+fit <- limma::lmFit(limma_expression, design)
+fit <- limma::eBayes(fit)
+
+limma_results <- limma::topTable(
+  fit,
+  coef = "tissueTumor",
+  number = Inf,
+  adjust.method = "BH",
+  sort.by = "P"
+)
+
+limma_results$probe_id <- rownames(limma_results)
+
+limma_results$gene_symbol <- annotation[["Gene symbol"]][
+  match(limma_results$probe_id, annotation$ID)
+]
+
+write.csv(
+  limma_results,
+  file.path(out_dir, "limma_results.csv"),
+  row.names = FALSE
+)
+
+limma_counts <- c(
+  raw_p_below_001 = sum(limma_results$P.Value < 0.001),
+  BH_FDR_below_05 = sum(limma_results$adj.P.Val < 0.05),
+  raw_p_below_001_and_twofold = sum(
+    limma_results$P.Value < 0.001 & abs(limma_results$logFC) > 1
+  )
+)
+
+print(limma_counts)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(out_dir, "sessionInfo_R.txt")
+)
+```
+
+
+
+
+
+
